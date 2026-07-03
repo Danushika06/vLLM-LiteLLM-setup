@@ -358,19 +358,18 @@ error.
     the container name, not localhost.
 -   **LiteLLM can't reach vLLM.** See section 5 never use the vLLM
     container name across different networks.
--   **Editing config.**yaml does nothing. It's mounted at start; restart
-    the proxy to reload: docker restart litellm-proxy.
+- **Editing `config.yaml` does nothing.** It's mounted at start; restart the proxy to reload: `docker restart litellm-proxy`.
 -   **First request is slow.** vLLM compiles/warms on the first call.
     Subsequent calls are fast.
 
 ## Quick Reference
 
-                   vLLM                        LiteLLM
-  ---------------- --------------------------- --------------------------
-  **Role**         Runs the model on the GPU   Gateway / auth / logging
-  **Port**         2237                        4000
-  **Needs GPU?**   Yes                         No
-  **Needs DB?**    No                          Yes (Postgres)
-  **Auth**         None (open)                 Master key + minted keys
-  **Config**       CLI flags                   config.yaml
-  **UI**           None                        :4000/ui
+| Feature | vLLM | LiteLLM |
+|---|---|---|
+| Role | Runs the model on the GPU | Gateway / auth / logging |
+| Port | `2237` | `4000` |
+| Needs GPU? | Yes | No |
+| Needs DB? | No | Yes (Postgres) |
+| Auth | None in this setup | Master key + minted API keys |
+| Config | CLI flags | `config.yaml` |
+| UI | None | `:4000/ui` |
