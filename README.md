@@ -1,17 +1,25 @@
-# vLLM + LiteLLM Setup Guide
+# vLLM + LiteLLM Setup Guide — Self-Hosted LLM Serving with an API Gateway
 
-A practical guide to serving an open-weight LLM with **vLLM** as the
-inference engine and **LiteLLM** as the API gateway.
+**A step-by-step guide to serving an open-weight model (Qwen3-4B-Instruct-2507) on an NVIDIA GPU with vLLM as the inference engine and LiteLLM as an authenticated OpenAI-compatible gateway backed by Postgres.**
 
-> \[!WARNING\] Replace all placeholder credentials with strong secrets.
-> Never commit real API keys, database passwords, or UI passwords to a
-> public repository.
+![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=white) ![NVIDIA](https://img.shields.io/badge/NVIDIA%20CUDA-76B900?style=flat&logo=nvidia&logoColor=white) ![vLLM](https://img.shields.io/badge/vLLM-30A2FF?style=flat) ![LiteLLM](https://img.shields.io/badge/LiteLLM-111111?style=flat) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?style=flat&logo=postgresql&logoColor=white) ![Hugging Face](https://img.shields.io/badge/Hugging%20Face-FFD21E?style=flat&logo=huggingface&logoColor=black)
 
-vllm-litellm-setup-guide
+> **Warning:** Replace all placeholder credentials with strong secrets. Never commit real API keys, database passwords, or UI passwords to a public repository.
 
-## 1. The Mental Model
+## Overview
 
-``` text
+This repo is documentation only: one README, no code. It records how I set up a local LLM endpoint on a single NVIDIA A40 host, written as a runbook with the reasoning behind each command so it can be reproduced from scratch. The stack is two parts:
+
+- **vLLM** loads the model weights onto the GPU and exposes an OpenAI-compatible API (`/v1/chat/completions`, `/v1/models`, and so on).
+- **LiteLLM** is a proxy that runs no model itself. It forwards requests to vLLM (or other backends) and adds what vLLM lacks: API-key issuance, usage tracking, rate limits, a web UI, and one consistent endpoint for many models.
+
+You can call vLLM directly. Put LiteLLM in front when you want auth, logging, several models behind one door, or a mix of local and hosted models.
+
+Status: this is the setup as I ran it, with one model. The commands use placeholders such as `YOUR_DB_PASSWORD`, `YOUR_LITELLM_MASTER_KEY` and `/path/to/models` that you must replace. Image tags are `latest` / `main-latest` in the commands, so a future release may behave differently from what is described here.
+
+## Architecture
+
+```text
    Client (Open WebUI, curl, your app)
             │
             │  OpenAI-style request, with a LiteLLM API key
@@ -33,20 +41,21 @@ vllm-litellm-setup-guide
         NVIDIA A40 GPU
 ```
 
-vLLM = the inference engine. It loads the model weights onto the GPU and
-exposes an OpenAI-compatible API (/v1/chat/completions, /v1/models,
-etc.). LiteLLM = the gateway. It does not run any model itself. It
-forwards requests to vLLM (and any other backends), and adds the things
-vLLM lacks: API-key issuance, usage tracking, rate limits, a web UI, and
-one consistent endpoint for many models. You can call vLLM directly. You
-put LiteLLM in front when you want auth, logging, multiple models behind
-one door, or to mix local + hosted models.
+| Feature | vLLM | LiteLLM |
+| --- | --- | --- |
+| Role | Runs the model on the GPU | Gateway / auth / logging |
+| Port | `2237` | `4000` |
+| Needs GPU? | Yes | No |
+| Needs DB? | No | Yes (Postgres) |
+| Auth | None in this setup | Master key + minted API keys |
+| Config | CLI flags | `config.yaml` |
+| UI | None | `:4000/ui` |
 
-## 2. Prerequisites: The GPU Host
+## 1. Prerequisites: The GPU Host
 
 vLLM needs the GPU; LiteLLM does not.
 
-``` bash
+```bash
 # NVIDIA driver must be present
 nvidia-smi          # should list the A40
 
@@ -59,19 +68,15 @@ sudo systemctl restart docker
 docker run --rm --runtime=nvidia --gpus all nvidia/cuda:12.4.0-base-ubuntu22.04 nvidia-smi
 ```
 
-If that last command prints your A40, the GPU plumbing is correct and
-vLLM will work.
+If that last command prints your A40, the GPU plumbing is correct and vLLM will work.
 
-## 3. Part 1: vLLM --- The Engine
+## 2. Part 1: vLLM, the Engine
 
-### 3.1 Get the Model Weights
+### 2.1 Get the Model Weights
 
-vLLM serves a model from a local directory. The running container mounts
-/path/to/models into the container as /models, and points at
-/models/Qwen3-4B-Instruct-2507. So the weights must live on the host
-first:
+vLLM serves a model from a local directory. The running container mounts `/path/to/models` into the container as `/models`, and points at `/models/Qwen3-4B-Instruct-2507`. So the weights must live on the host first:
 
-``` bash
+```bash
 cd /path/to/models
 
 # Easiest: huggingface CLI
@@ -79,14 +84,11 @@ pip install -U "huggingface_hub[cli]"
 hf download Qwen/Qwen3-4B-Instruct-2507  --local-dir ./Qwen3-4B-Instruct-2507
 ```
 
-After this you should have ./Qwen3-4B-Instruct-2507/ containing
-config.json, \*.safetensors, tokenizer files, etc.
+After this you should have `./Qwen3-4B-Instruct-2507/` containing `config.json`, `*.safetensors`, tokenizer files, and so on.
 
-### 3.2 Run vLLM
+### 2.2 Run vLLM
 
-This is your actual command, formatted for readability:
-
-``` bash
+```bash
 docker run -d \
   --name vllm-qwen3-4b \
   --runtime nvidia --gpus all \
@@ -104,47 +106,23 @@ docker run -d \
     --tool-call-parser hermes
 ```
 
-### 3.3 What Every Flag Means
+### 2.3 What Every Flag Means
 
-  ---------------------------------------------------------------------------------------------
-  Flag                                                      Meaning
-  --------------------------------------------------------- -----------------------------------
-  `--runtime nvidia --gpus all`                             Give the container the GPU. Without
-                                                            this it loads on CPU (or fails).
+| Flag | Meaning |
+| --- | --- |
+| `--runtime nvidia --gpus all` | Give the container the GPU. Without this it loads on CPU (or fails). |
+| `-v .../models:/models` | Mount host weights into the container so they persist outside it. |
+| `--model /models/Qwen3-4B-Instruct-2507` | The folder vLLM loads (path inside the container). |
+| `--served-model-name qwen3-4b` | The name clients use in API calls. LiteLLM points at this name. |
+| `--gpu-memory-utilization 0.7` | Use 70% of GPU VRAM. Lower it if other things share the GPU; raise toward 0.9 for max KV-cache (longer/concurrent contexts). |
+| `--max-model-len 131072` | Max context window (128K tokens). Bigger means more VRAM reserved for the KV cache. |
+| `--dtype bfloat16` | Weight precision. bf16 is the standard for Ampere/A40. |
+| `--host 0.0.0.0 --port 2237` | Listen on all interfaces, port 2237. |
+| `--enable-auto-tool-choice` + `--tool-call-parser hermes` | Turn on function/tool calling. `hermes` is the correct parser for Qwen3. |
 
-  `-v .../models:/models`                                   Mount host weights into the
-                                                            container so they persist outside
-                                                            it.
+### 2.4 Verify vLLM Works
 
-  `--model /models/Qwen3-4B-Instruct-2507`                  The folder vLLM loads (path inside
-                                                            the container).
-
-  `--served-model-name qwen3-4b`                            The name clients use in API calls.
-                                                            Remember this LiteLLM points at it.
-
-  `--gpu-memory-utilization 0.7`                            Use 70% of GPU VRAM. Lower it if
-                                                            other things share the GPU; raise
-                                                            toward 0.9 for max KV-cache
-                                                            (longer/concurrent contexts).
-
-  `--max-model-len 131072`                                  Max context window (128K tokens).
-                                                            Bigger = more VRAM reserved for the
-                                                            KV cache.
-
-  `--dtype bfloat16`                                        Weight precision. bf16 is the
-                                                            standard for Ampere/A40.
-
-  `--host 0.0.0.0 --port 2237`                              Listen on all interfaces, port
-                                                            2237.
-
-  `--enable-auto-tool-choice + --tool-call-parser hermes`   Turn on function/tool calling.
-                                                            hermes is the correct parser for
-                                                            Qwen3.
-  ---------------------------------------------------------------------------------------------
-
-### 3.4 Verify vLLM Works
-
-``` bash
+```bash
 # List the model   confirms it loaded
 curl http://localhost:2237/v1/models
 
@@ -157,28 +135,23 @@ curl http://localhost:2237/v1/chat/completions \
   }'
 ```
 
-Watch the logs while the model loads (it takes a minute or two on first
-start):
+Watch the logs while the model loads (it takes a minute or two on first start):
 
-``` bash
+```bash
 docker logs -f vllm-qwen3-4b
 ```
 
-Look for a line like Uvicorn running on http://0.0.0.0:2237. Do not
-proceed until the two curl calls above succeed. LiteLLM is only as good
-as the engine behind it.
+Look for a line like `Uvicorn running on http://0.0.0.0:2237`. Do not proceed until the two curl calls above succeed. LiteLLM is only as good as the engine behind it.
 
-## 4. Part 2: LiteLLM --- The Gateway
+## 3. Part 2: LiteLLM, the Gateway
 
-LiteLLM needs three things: a Postgres database, a config file, and the
-network that lets it reach vLLM.
+LiteLLM needs three things: a Postgres database, a config file, and the network that lets it reach vLLM.
 
-### 4.1 The Database
+### 3.1 The Database
 
-LiteLLM stores keys, users, and spend in Postgres. Your stack runs it as
-litellm-db:
+LiteLLM stores keys, users, and spend in Postgres. This stack runs it as `litellm-db`:
 
-``` bash
+```bash
 docker network create litellm-net
 
 docker run -d \
@@ -192,22 +165,19 @@ docker run -d \
   postgres:16
 ```
 
-Because it's on litellm-net, LiteLLM can reach it by the name litellm-db
-which is exactly what the DATABASE_URL uses.
+Because it is on `litellm-net`, LiteLLM can reach it by the name `litellm-db`, which is exactly what the `DATABASE_URL` uses.
 
-### 4.2 The Config File
+### 3.2 The Config File
 
-This is the heart of LiteLLM and the one piece the docker run command
-does not show you. Here's a config that matches your setup. Create it at
-/path/to/litellm/config.yaml:
+This is the heart of LiteLLM and the one piece the `docker run` command does not show. Create it at `/path/to/litellm/config.yaml`:
 
-``` yaml
+```yaml
 model_list:
   - model_name: qwen3-4b              # the name CLIENTS will use via LiteLLM
     litellm_params:
       model: openai/qwen3-4b          # "openai/" = treat backend as OpenAI-compatible;
                                       #   "qwen3-4b" must match vLLM's --served-model-name
-      api_base: http://172.17.0.1:2237/v1   # how LiteLLM reaches vLLM   SEE SECTION 5
+      api_base: http://172.17.0.1:2237/v1   # how LiteLLM reaches vLLM   SEE SECTION 4
       api_key: "none"                 # vLLM has no auth, but the field is required
 
 general_settings:
@@ -220,18 +190,16 @@ litellm_settings:
 
 The mapping to remember:
 
-``` text
+```text
 client sends model="qwen3-4b"
         → LiteLLM matches model_name: qwen3-4b
         → forwards to api_base (vLLM) asking for model "qwen3-4b"  (the openai/ part)
         → vLLM serves it because --served-model-name was qwen3-4b
 ```
 
-### 4.3 Run LiteLLM
+### 3.3 Run LiteLLM
 
-Your actual command, formatted:
-
-``` bash
+```bash
 docker run -d \
   --name litellm-proxy \
   --network litellm-net \
@@ -246,29 +214,18 @@ docker run -d \
     --config /app/config.yaml --port 4000 --host 0.0.0.0
 ```
 
-  ---------------------------------------------------------------------------
-  Flag / Environment Variable             Meaning
-  --------------------------------------- -----------------------------------
-  `--network litellm-net`                 Same network as Postgres, so
-                                          litellm-db resolves.
+| Flag / Environment Variable | Meaning |
+| --- | --- |
+| `--network litellm-net` | Same network as Postgres, so `litellm-db` resolves. |
+| `-v .../config.yaml:/app/config.yaml` | Mount your config in; `--config` points at it. |
+| `DATABASE_URL` | Connection string to Postgres (mirrors what is in the config). |
+| `LITELLM_MASTER_KEY` | The admin/root key. Treat it like a password. |
+| `UI_USERNAME` / `UI_PASSWORD` | Login for the web UI at `:4000/ui`. |
+| `--host 0.0.0.0 --port 4000` | Listen everywhere on port 4000. |
 
-  `-v .../config.yaml:/app/config.yaml`   Mount your config in; --config
-                                          points at it.
+### 3.4 Verify LiteLLM
 
-  `DATABASE_URL`                          Connection string to Postgres
-                                          (mirrors what's in the config).
-
-  `LITELLM_MASTER_KEY`                    The admin/root key. Treat it like a
-                                          password.
-
-  `UI_USERNAME / UI_PASSWORD`             Login for the web UI at :4000/ui.
-
-  `--host 0.0.0.0 --port 4000`            Listen everywhere on port 4000.
-  ---------------------------------------------------------------------------
-
-### 4.4 Verify LiteLLM
-
-``` bash
+```bash
 # Note: requests now need the LiteLLM key, not vLLM
 curl http://localhost:4000/v1/chat/completions \
   -H "Authorization: Bearer YOUR_LITELLM_MASTER_KEY" \
@@ -279,58 +236,41 @@ curl http://localhost:4000/v1/chat/completions \
   }'
 ```
 
-The UI lives at http://`<host>`{=html}:4000/ui (log in with your
-configured UI username and password). From there you can mint per-user
-API keys, set spend limits, and watch request logs.
+The UI lives at `http://<host>:4000/ui` (log in with your configured UI username and password). From there you can mint per-user API keys, set spend limits, and watch request logs.
 
-## 5. The Networking Gotcha
+## 4. The Networking Gotcha
 
-Look carefully at the two docker run commands:
+Look carefully at the two `docker run` commands:
 
-vLLM is on --network=bridge LiteLLM is on --network=litellm-net
-Different networks → LiteLLM cannot reach vLLM by container name. This
-is why the api_base in the config is not http://vllm-qwen3-4b:2237. That
-name would never resolve. Instead the request has to leave the LiteLLM
-container, hit the host, and come back in through vLLM's published port
-2237. Three ways to express "the host":
+- vLLM is on the default `bridge` network.
+- LiteLLM is on `litellm-net`.
 
-  --------------------------------------------------------------------------------------
-  `api_base` value                        When to use
-  --------------------------------------- ----------------------------------------------
-  `http://172.17.0.1:2237/v1`             The default Docker bridge gateway = the host.
-                                          Works from most setups. Used in the config
-                                          above.
+Different networks mean LiteLLM cannot reach vLLM by container name. This is why the `api_base` in the config is not `http://vllm-qwen3-4b:2237`. That name would never resolve. Instead the request has to leave the LiteLLM container, hit the host, and come back in through vLLM's published port 2237. Three ways to express "the host":
 
-  `http://<HOST_LAN_IP>:2237/v1`          The machine's real IP (e.g. 192.168.x.x). Most
-                                          explicit; survives Docker quirks.
+| `api_base` value | When to use |
+| --- | --- |
+| `http://172.17.0.1:2237/v1` | The default Docker bridge gateway, which is the host. Works from most setups. Used in the config above. |
+| `http://<HOST_LAN_IP>:2237/v1` | The machine's real IP (for example 192.168.x.x). Most explicit; survives Docker quirks. |
+| `http://host.docker.internal:2237/v1` | Cleanest name, but you must add `--add-host=host.docker.internal:host-gateway` to the LiteLLM `docker run`. |
 
-  `http://host.docker.internal:2237/v1`   Cleanest name but you must add
-                                          --add-host=host.docker.internal:host-gateway
-                                          to the LiteLLM docker run.
-  --------------------------------------------------------------------------------------
+The cleaner fix, recommended for a fresh build, is to put both containers on `litellm-net`. Then they can talk by name and you skip the host hop entirely:
 
-The cleaner fix (recommended for a fresh build): put both containers on
-litellm-net. Then they can talk by name and you skip the host hop
-entirely:
-
-``` bash
+```bash
 # add vLLM to the same network instead of plain bridge
 docker run -d --name vllm-qwen3-4b --network litellm-net ... (rest unchanged)
 ```
 
 and the config becomes simply:
 
-``` yaml
+```yaml
       api_base: http://vllm-qwen3-4b:2237/v1
 ```
 
-Either works. The existing live setup uses the host-IP route because the
-two were started on separate networks; a from-scratch build is simpler
-on one shared network.
+Either works. My live setup used the host-IP route because the two containers were started on separate networks; a from-scratch build is simpler on one shared network.
 
-## 6. End-to-End Test
+## 5. End-to-End Test
 
-``` bash
+```bash
 # 1. vLLM directly (no auth)   proves the engine
 curl http://localhost:2237/v1/models
 
@@ -341,35 +281,24 @@ curl http://localhost:4000/v1/chat/completions \
   -d '{"model":"qwen3-4b","messages":[{"role":"user","content":"hello"}]}'
 ```
 
-If (1) works but (2) fails, the problem is almost always the api_base
-networking in section 5 check docker logs litellm-proxy for a connection
-error.
+If (1) works but (2) fails, the problem is almost always the `api_base` networking in section 4. Check `docker logs litellm-proxy` for a connection error.
 
-## 7. Common Pitfalls
+## 6. Common Pitfalls
 
--   **Model name mismatch.** vLLM's --served-model-name, the model: line
-    in the config (after openai/), and what the client sends must all
-    agree. One typo and you get "model not found."
--   **Out-of-memory on startup.** Lower --gpu-memory-utilization or
-    --max-model-len. 128K context reserves a lot of VRAM for the KV
-    cache even before any request arrives.
--   **LiteLLM can't reach Postgres.** Confirm litellm-db is on
-    litellm-net and healthy (docker ps); the database_url host must be
-    the container name, not localhost.
--   **LiteLLM can't reach vLLM.** See section 5 never use the vLLM
-    container name across different networks.
-- **Editing `config.yaml` does nothing.** It's mounted at start; restart the proxy to reload: `docker restart litellm-proxy`.
--   **First request is slow.** vLLM compiles/warms on the first call.
-    Subsequent calls are fast.
+- **Model name mismatch.** vLLM's `--served-model-name`, the `model:` line in the config (after `openai/`), and what the client sends must all agree. One typo and you get "model not found."
+- **Out-of-memory on startup.** Lower `--gpu-memory-utilization` or `--max-model-len`. A 128K context reserves a lot of VRAM for the KV cache even before any request arrives.
+- **LiteLLM can't reach Postgres.** Confirm `litellm-db` is on `litellm-net` and healthy (`docker ps`); the `database_url` host must be the container name, not `localhost`.
+- **LiteLLM can't reach vLLM.** See section 4. Never use the vLLM container name across different networks.
+- **Editing `config.yaml` does nothing.** It is mounted at start; restart the proxy to reload: `docker restart litellm-proxy`.
+- **First request is slow.** vLLM compiles and warms up on the first call. Subsequent calls are fast.
 
-## Quick Reference
+---
 
-| Feature | vLLM | LiteLLM |
-|---|---|---|
-| Role | Runs the model on the GPU | Gateway / auth / logging |
-| Port | `2237` | `4000` |
-| Needs GPU? | Yes | No |
-| Needs DB? | No | Yes (Postgres) |
-| Auth | None in this setup | Master key + minted API keys |
-| Config | CLI flags | `config.yaml` |
-| UI | None | `:4000/ui` |
+## Contact
+
+<table>
+  <tr><td><b>GitHub:</b> <a href="https://github.com/Danushika06">Danushika06</a></td><td><b>LinkedIn:</b> <a href="https://www.linkedin.com/in/danushika-n-323b4628b/">danushika-n</a></td></tr>
+  <tr><td colspan="2" align="center"><b>Email:</b> <a href="mailto:danushikanagarajan@gmail.com">danushikanagarajan@gmail.com</a></td></tr>
+</table>
+
+Built by **Danushika N**
